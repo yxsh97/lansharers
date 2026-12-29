@@ -1,19 +1,22 @@
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::ConnectInfo,
     http::{header, Method, Request, StatusCode},
     Router,
 };
+use futures_util::stream;
 use http_body_util::BodyExt;
 use lan_file_share::{
-    build_router, sanitize_upload_filename, validate_download_name, AdminStatus, AppState,
-    FileEntry, ALLOWED_ADMIN_HOST,
+    build_router, sanitize_upload_filename, select_best_lan_ip, validate_download_name,
+    AdminStatus, AppState, FileEntry, ALLOWED_ADMIN_HOST,
 };
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 use tempfile::TempDir;
+use tokio::sync::mpsc;
 use tower::ServiceExt;
 
 const ANDROID_UA: &str = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36";
@@ -1192,4 +1195,311 @@ async fn remove_only_allowed_on_uploading_device() {
     .await;
     assert_eq!(p1_del_own.status(), StatusCode::OK);
     assert!(!tmp.path().join("phone1.txt").exists());
+}
+
+#[tokio::test]
+async fn lan_ip_detection_prefers_wifi_ethernet_over_vm_and_never_uses_loopback() {
+    // Prefers Wi-Fi over VM/virtual adapters
+    let ifaces = vec![
+        (
+            "vEthernet (WSL)".to_string(),
+            IpAddr::V4(Ipv4Addr::new(172, 24, 16, 1)),
+        ),
+        (
+            "VirtualBox Host-Only Network".to_string(),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 56, 1)),
+        ),
+        (
+            "VMware Network Adapter VMnet8".to_string(),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 120, 1)),
+        ),
+        (
+            "Wi-Fi".to_string(),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
+        ),
+        (
+            "Loopback Pseudo-Interface 1".to_string(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ),
+    ];
+    assert_eq!(
+        select_best_lan_ip(&ifaces),
+        Some(Ipv4Addr::new(192, 168, 1, 42))
+    );
+
+    // Prefers Ethernet over VM adapters when Wi-Fi is absent
+    let eth_ifaces = vec![
+        (
+            "docker0".to_string(),
+            IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1)),
+        ),
+        (
+            "Ethernet".to_string(),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 15)),
+        ),
+    ];
+    assert_eq!(
+        select_best_lan_ip(&eth_ifaces),
+        Some(Ipv4Addr::new(10, 0, 0, 15))
+    );
+
+    // Ignores loopback, link-local, public IPs, and IPv6
+    let no_lan_ifaces = vec![
+        ("lo".to_string(), IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        (
+            "Wi-Fi".to_string(),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 10, 20)),
+        ),
+        ("WAN".to_string(), IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
+        ("Wi-Fi".to_string(), IpAddr::V6(Ipv6Addr::LOCALHOST)),
+    ];
+    assert_eq!(select_best_lan_ip(&no_lan_ifaces), None);
+
+    // When no LAN IP is available, status never exposes 127.0.0.1, reports url_error, and QR returns 503
+    let tmp = TempDir::new().unwrap();
+    let state = AppState::with_lan_ip_provider(
+        tmp.path().to_path_buf(),
+        1024 * 1024,
+        Duration::from_secs(600),
+        Duration::from_secs(60),
+        Arc::new(|| None),
+    )
+    .unwrap();
+    let app = build_router(state);
+
+    let st = admin_toggle(&app, true).await;
+    assert!(st.url.is_empty());
+    assert!(!st.url.contains("127.0.0.1"));
+    assert!(st.url_error.is_some());
+
+    let qr = send(
+        &app,
+        with_ip(
+            Request::builder()
+                .uri("/api/admin/qr")
+                .header(header::HOST, ALLOWED_ADMIN_HOST)
+                .body(Body::empty())
+                .unwrap(),
+            loopback_addr(),
+        ),
+    )
+    .await;
+    assert_eq!(qr.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn stop_sharing_cancels_active_upload_and_deletes_partial_file() {
+    let tmp = TempDir::new().unwrap();
+    let app = build_router(AppState::new(tmp.path().to_path_buf()).unwrap());
+
+    let pin = admin_toggle(&app, true).await.pin;
+    let login = phone_login_req(&app, &pin, ANDROID_UA, lan_addr(110), None).await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = extract_cookie_pair(&login);
+
+    let boundary = "----CancelUploadBoundary";
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let body_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+
+    let req = with_ip(
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/upload")
+            .header(header::COOKIE, &cookie)
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={}", boundary),
+            )
+            .body(Body::from_stream(body_stream))
+            .unwrap(),
+        lan_addr(110),
+    );
+
+    let app_clone = app.clone();
+    let upload_task = tokio::spawn(async move { app_clone.oneshot(req).await.unwrap() });
+
+    // Send first part of multipart upload (creates file & writes partial bytes)
+    let part1 = format!(
+        "--{}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"partial.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n{}",
+        boundary,
+        "A".repeat(4096)
+    );
+    tx.send(Ok(Bytes::from(part1))).await.unwrap();
+
+    // Wait briefly until the partial file exists on disk
+    let partial_path = tmp.path().join("partial.bin");
+    for _ in 0..40 {
+        if partial_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(partial_path.exists(), "partial file should be created during streaming upload");
+
+    // Stop sharing while upload is still open (tx not closed yet)
+    let stopped = admin_toggle(&app, false).await;
+    assert!(!stopped.running);
+
+    let upload_resp = upload_task.await.unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !partial_path.exists(),
+        "partial upload file must be deleted when sharing stops"
+    );
+}
+
+#[tokio::test]
+async fn stop_sharing_cancels_active_download() {
+    let tmp = TempDir::new().unwrap();
+    let app = build_router(AppState::new(tmp.path().to_path_buf()).unwrap());
+
+    // Upload a 1 MB file from laptop so download spans many 64 KB chunks
+    let boundary = "----BigDlBoundary";
+    let big_content = vec![b'Z'; 1024 * 1024];
+    let body = build_multipart_body(boundary, &[("big.bin", &big_content)]);
+    let up = send(
+        &app,
+        with_ip(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/upload")
+                .header(header::HOST, ALLOWED_ADMIN_HOST)
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={}", boundary),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+            loopback_addr(),
+        ),
+    )
+    .await;
+    assert_eq!(up.status(), StatusCode::OK);
+
+    let pin = admin_toggle(&app, true).await.pin;
+    let login = phone_login_req(&app, &pin, ANDROID_UA, lan_addr(111), None).await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = extract_cookie_pair(&login);
+
+    let dl_resp = send(
+        &app,
+        with_ip(
+            Request::builder()
+                .uri("/api/download/big.bin")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+            lan_addr(111),
+        ),
+    )
+    .await;
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+
+    let mut body = dl_resp.into_body();
+    // Read first frame
+    let first = body.frame().await.expect("expected first chunk").unwrap();
+    let mut received_bytes = first.into_data().unwrap().len();
+    assert!(received_bytes > 0);
+
+    // Stop sharing mid-download
+    let _ = admin_toggle(&app, false).await;
+
+    // Subsequent reads must error or abort before transferring the full 1 MB file
+    let mut saw_error = false;
+    while let Some(frame_res) = body.frame().await {
+        match frame_res {
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    received_bytes += data.len();
+                }
+            }
+            Err(_) => {
+                saw_error = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_error || received_bytes < big_content.len(),
+        "download should have been cancelled on stop sharing (received {} of {})",
+        received_bytes,
+        big_content.len()
+    );
+}
+
+#[tokio::test]
+async fn session_stays_alive_during_long_transfer() {
+    let tmp = TempDir::new().unwrap();
+    // Short 120ms idle timeout
+    let state = AppState::with_config(
+        tmp.path().to_path_buf(),
+        10 * 1024 * 1024,
+        Duration::from_millis(120),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let app = build_router(state);
+
+    let pin = admin_toggle(&app, true).await.pin;
+    let login = phone_login_req(&app, &pin, ANDROID_UA, lan_addr(112), None).await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = extract_cookie_pair(&login);
+
+    let boundary = "----KeepAliveBoundary";
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let body_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+
+    let req = with_ip(
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/upload")
+            .header(header::COOKIE, &cookie)
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={}", boundary),
+            )
+            .body(Body::from_stream(body_stream))
+            .unwrap(),
+        lan_addr(112),
+    );
+
+    let app_clone = app.clone();
+    let upload_task = tokio::spawn(async move { app_clone.oneshot(req).await.unwrap() });
+
+    // Stream chunks over ~240ms (> 120ms idle timeout)
+    let header_chunk = format!(
+        "--{}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"slow.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+        boundary
+    );
+    tx.send(Ok(Bytes::from(header_chunk))).await.unwrap();
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        tx.send(Ok(Bytes::from_static(b"chunk-data-12345"))).await.unwrap();
+    }
+    tx.send(Ok(Bytes::from(format!("\r\n--{}--\r\n", boundary))))
+        .await
+        .unwrap();
+    drop(tx);
+
+    let upload_resp = upload_task.await.unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+
+    // Immediately after the 240ms transfer, session must still be alive (200, not 401)
+    let files_resp = send(
+        &app,
+        with_ip(
+            Request::builder()
+                .uri("/api/files")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+            lan_addr(112),
+        ),
+    )
+    .await;
+    assert_eq!(files_resp.status(), StatusCode::OK);
 }
