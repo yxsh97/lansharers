@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LAN share: laptop</title>
+<style>
+:root{--bg:#eef2f6;--card:#fff;--ink:#142233;--dim:#566579;--line:#cfd8e3;--go:#1f4fd8;--on:#fff;--bad:#b3261e}
+@media (prefers-color-scheme:dark){:root{--bg:#101a27;--card:#182536;--ink:#e8eef6;--dim:#9dadc2;--line:#2d3f57;--go:#8fb0ff;--on:#0c1830;--bad:#ff9d94}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:24px 16px}
+h1{font-size:1.6rem;margin:0}
+h2{font-size:1.1rem;margin:28px 0 8px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:20px}
+button{font:inherit;font-weight:600;border:0;border-radius:10px;padding:10px 20px;background:var(--go);color:var(--on);cursor:pointer}
+button:focus-visible{outline:3px solid var(--go);outline-offset:3px}
+.drop{display:block;border:2px dashed var(--go);border-radius:14px;padding:24px 16px;text-align:center;background:var(--card);cursor:pointer;margin-top:8px}
+.drop.over{background:var(--bg)}
+.drop input{position:absolute;opacity:0;width:1px;height:1px}
+.drop:focus-within{outline:3px solid var(--go);outline-offset:3px}
+progress{width:100%;margin-top:10px;accent-color:var(--go)}
+#connect{display:flex;flex-wrap:wrap;gap:20px;align-items:center;background:var(--card);border-radius:14px;padding:20px}
+#qr{width:150px;height:150px;background:#fff;border-radius:8px;padding:8px}
+.big{font-size:1.4rem;font-weight:700;overflow-wrap:anywhere;margin:0 0 12px}
+.pin-row{display:flex;align-items:center;gap:12px}
+.pin-row .big{margin:0;letter-spacing:.15em}
+.pin-btn{background:transparent;color:var(--go);border:1px solid var(--line);padding:6px 12px;border-radius:8px;font-size:.875rem}
+.dim{color:var(--dim)}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+li .meta{display:flex;align-items:center;gap:12px;flex-shrink:0}
+.remove{background:transparent;color:var(--bad);border:1px solid var(--line);padding:4px 10px;border-radius:8px;font-size:.875rem;font-weight:600}
+.dl{color:var(--go);border:1px solid var(--line);padding:4px 10px;border-radius:8px;font-size:.875rem;font-weight:600;text-decoration:none}
+.dl:focus-visible{outline:3px solid var(--go);outline-offset:3px}
+#msg{color:var(--bad)}
+#uploadMsg{min-height:1.4em;margin:8px 0 0}
+.bad{color:var(--bad)}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>LAN share</h1><span id="state" class="dim" role="status">Sharing is off</span></div>
+    <button id="toggle" type="button">Start sharing</button>
+  </header>
+
+  <section id="connect" hidden>
+    <img id="qr" alt="QR code for the phone address">
+    <div>
+      <span class="dim">Open on your phone</span>
+      <p class="big" id="url"></p>
+      <span class="dim">PIN</span>
+      <div class="pin-row">
+        <p class="big" id="pin">••••••</p>
+        <button id="pinToggle" class="pin-btn" type="button" aria-pressed="false">Show PIN</button>
+      </div>
+    </div>
+  </section>
+
+  <h2>Send files to phone</h2>
+  <label id="drop" class="drop">
+    <input id="picker" type="file" multiple>
+    <strong>Choose or drop files here</strong>
+    <span class="dim" style="display:block">Added files appear on your phone for download</span>
+  </label>
+  <progress id="bar" max="100" value="0" hidden></progress>
+  <p id="uploadMsg" class="dim" role="status"></p>
+
+  <h2><label for="max">Phones allowed</label></h2>
+  <input id="max" type="number" min="1" max="10" value="1" style="font:inherit;width:6em;padding:8px">
+  <span id="count" class="dim">0 connected</span>
+
+  <h2>Shared folder</h2>
+  <p id="folder" class="dim">Not loaded</p>
+
+  <h2>Shared files</h2>
+  <ul id="list"></ul>
+  <p id="msg" role="alert"></p>
+</main>
+
+<script>
+// Backend contract (answer these to the laptop itself only):
+// GET    /api/admin/status       -> {running, url, pin, folder, received:[{name,size}], max_phones, connected}
+// POST   /api/admin/toggle       -> JSON {running:bool}, returns the same status
+// GET    /api/admin/qr           -> SVG image of url
+// POST   /api/admin/limit        -> JSON {max_phones:number}, returns the same status
+// POST   /api/admin/upload       -> multipart field "file" (repeated), returns the same status
+// DELETE /api/admin/files/{name} -> deletes a file from the shared folder, returns the same status
+const DEMO = location.protocol === 'file:';
+const $ = id => document.getElementById(id);
+let running = false;
+let currentPin = '';
+let pinVisible = false;
+let pinCountdown = 0;
+let pinTimer = null;
+let demo = { max_phones: 1, connected: 0, running: false, url: 'http://192.168.1.5:3000', pin: '482913',
+  folder: 'C:\\Users\\You\\Downloads\\Received', received: [{ name: 'photo.jpg', size: 3100000 }] };
+
+function hidePin() {
+  if (pinTimer) { clearInterval(pinTimer); pinTimer = null; }
+  pinVisible = false;
+  pinCountdown = 0;
+  renderPin();
+}
+
+function revealPinFor5s() {
+  if (pinTimer) { clearInterval(pinTimer); pinTimer = null; }
+  pinVisible = true;
+  pinCountdown = 5;
+  renderPin();
+  pinTimer = setInterval(() => {
+    pinCountdown -= 1;
+    if (pinCountdown <= 0) {
+      hidePin();
+    } else {
+      renderPin();
+    }
+  }, 1000);
+}
+
+function renderPin() {
+  $('pin').textContent = pinVisible && currentPin ? currentPin : '••••••';
+  $('pinToggle').textContent = pinVisible ? 'Hide PIN (' + pinCountdown + 's)' : 'Show PIN';
+  $('pinToggle').setAttribute('aria-pressed', String(pinVisible));
+}
+
+function formatSize(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  while (bytes >= 1024 && i < 3) { bytes /= 1024; i++; }
+  return bytes.toFixed(i ? 1 : 0) + ' ' + units[i];
+}
+
+function sayUpload(text, bad) {
+  $('uploadMsg').textContent = text;
+  $('uploadMsg').className = bad ? 'bad' : 'dim';
+}
+
+function show(s) {
+  const wasRunning = running;
+  running = s.running;
+  if (!running || (!wasRunning && running) || (currentPin && s.pin !== currentPin)) {
+    hidePin();
+  }
+  currentPin = s.pin || '';
+  $('state').textContent = running ? 'Sharing is on' : 'Sharing is off';
+  $('toggle').textContent = running ? 'Stop sharing' : 'Start sharing';
+  $('connect').hidden = !running;
+  $('url').textContent = s.url;
+  renderPin();
+  $('folder').textContent = s.folder;
+  if (document.activeElement !== $('max')) $('max').value = s.max_phones;
+  $('count').textContent = s.connected + ' connected';
+  $('qr').hidden = DEMO;
+  if (running && !DEMO && !$('qr').getAttribute('src')) $('qr').src = '/api/admin/qr';
+  if (!running) $('qr').removeAttribute('src');
+  $('list').replaceChildren(...s.received.map(f => {
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    const meta = document.createElement('span');
+    const sz = document.createElement('span');
+    const dl = document.createElement('a');
+    name.textContent = f.name;
+    meta.className = 'meta';
+    sz.className = 'dim';
+    sz.textContent = formatSize(f.size);
+    dl.className = 'dl';
+    dl.textContent = 'Download';
+    dl.href = DEMO ? '#' : '/api/admin/download/' + encodeURIComponent(f.name);
+    dl.setAttribute('download', f.name);
+    meta.append(sz, dl);
+    if (f.can_remove) {
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'remove';
+      del.textContent = 'Remove';
+      del.onclick = () => {
+        if (DEMO) {
+          demo.received = demo.received.filter(x => x.name !== f.name);
+          return show(demo);
+        }
+        call('/api/admin/files/' + encodeURIComponent(f.name), { method: 'DELETE' });
+      };
+      meta.append(del);
+    }
+    li.append(name, meta);
+    return li;
+  }));
+  if (!s.received.length) $('list').textContent = 'No shared files yet.';
+}
+
+async function call(path, options) {
+  try {
+    const res = await fetch(path, options);
+    if (!res.ok) throw new Error();
+    show(await res.json());
+    $('msg').textContent = '';
+  } catch {
+    $('msg').textContent = 'The app isn’t responding. Check that it is still running.';
+  }
+}
+
+function uploadFiles(fileList) {
+  if (!fileList || !fileList.length) return;
+  if (DEMO) {
+    for (const file of fileList) demo.received.push({ name: file.name, size: file.size });
+    show(demo);
+    return sayUpload('Preview only: added to demo list.');
+  }
+  const picker = $('picker');
+  const data = new FormData();
+  for (const file of fileList) data.append('file', file);
+
+  const xhr = new XMLHttpRequest();
+  const done = (text, bad) => {
+    $('bar').hidden = true;
+    picker.disabled = false;
+    picker.value = '';
+    sayUpload(text, bad);
+  };
+  xhr.upload.onprogress = e => { if (e.lengthComputable) $('bar').value = e.loaded / e.total * 100; };
+  xhr.onload = () => {
+    if (xhr.status !== 200) return done('Could not add files. Try again.', true);
+    try { show(JSON.parse(xhr.responseText)); } catch {}
+    done('Ready for phone to download.');
+  };
+  xhr.onerror = () => done('Connection lost. Try again.', true);
+  $('bar').value = 0;
+  $('bar').hidden = false;
+  picker.disabled = true;
+  sayUpload('Adding files…');
+  xhr.open('POST', '/api/admin/upload');
+  xhr.send(data);
+}
+
+$('picker').onchange = () => uploadFiles($('picker').files);
+
+const drop = $('drop');
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => {
+  e.preventDefault();
+  drop.classList.remove('over');
+  uploadFiles(e.dataTransfer.files);
+};
+
+$('pinToggle').onclick = () => {
+  if (pinVisible) {
+    hidePin();
+  } else {
+    revealPinFor5s();
+  }
+};
+
+$('toggle').onclick = () => {
+  if (DEMO) { demo.running = !demo.running; return show(demo); }
+  call('/api/admin/toggle', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ running: !running })
+  });
+};
+
+$('max').onchange = () => {
+  const n = Math.min(10, Math.max(1, Math.round(Number($('max').value)) || 1));
+  $('max').value = n;
+  if (DEMO) { demo.max_phones = n; return; }
+  call('/api/admin/limit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ max_phones: n })
+  });
+};
+
+if (DEMO) show(demo);
+else {
+  const poll = () => call('/api/admin/status').finally(() => setTimeout(poll, 3000));
+  poll();
+}
+</script>
+</body>
+</html>
