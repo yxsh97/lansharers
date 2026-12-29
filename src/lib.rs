@@ -1,5 +1,5 @@
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{ConnectInfo, DefaultBodyLimit, Extension, Multipart, Path, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
@@ -7,6 +7,7 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
+use futures_util::stream;
 use hmac::{Hmac, Mac};
 use qrcode::{render::svg, QrCode};
 use rand::{rngs::OsRng, Rng, RngCore};
@@ -14,13 +15,17 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::{
     collections::{BTreeMap, HashMap},
-    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Component, Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use tokio::{fs::OpenOptions, io::AsyncWriteExt};
+use tokio::{
+    fs::OpenOptions,
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::{mpsc, watch},
+};
 use tokio_util::io::ReaderStream;
 
 pub const INDEX_HTML: &str = include_str!("../index.html");
@@ -52,6 +57,8 @@ pub struct FileEntry {
 pub struct AdminStatus {
     pub running: bool,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_error: Option<String>,
     pub pin: String,
     pub folder: String,
     pub received: Vec<FileEntry>,
@@ -102,7 +109,11 @@ struct InnerState {
     login_attempts: HashMap<IpAddr, LoginAttempt>,
     /// Filenames shared during this app launch mapped to the device/session that uploaded them.
     shared_files: BTreeMap<String, FileOwner>,
+    /// Signals active phone transfers to abort when sharing is stopped.
+    cancel_tx: watch::Sender<bool>,
 }
+
+type LanIpProvider = Arc<dyn Fn() -> Option<Ipv4Addr> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -111,6 +122,7 @@ pub struct AppState {
     session_idle_timeout: Duration,
     lockout_duration: Duration,
     pepper: [u8; 32],
+    lan_ip_provider: LanIpProvider,
     inner: Arc<Mutex<InnerState>>,
 }
 
@@ -137,15 +149,33 @@ impl AppState {
         session_idle_timeout: Duration,
         lockout_duration: Duration,
     ) -> std::io::Result<Self> {
+        Self::with_lan_ip_provider(
+            shared_dir,
+            max_upload_bytes,
+            session_idle_timeout,
+            lockout_duration,
+            Arc::new(detect_lan_ip),
+        )
+    }
+
+    pub fn with_lan_ip_provider(
+        shared_dir: PathBuf,
+        max_upload_bytes: u64,
+        session_idle_timeout: Duration,
+        lockout_duration: Duration,
+        lan_ip_provider: LanIpProvider,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(&shared_dir)?;
         let mut pepper = [0u8; 32];
         OsRng.fill_bytes(&mut pepper);
+        let (cancel_tx, _) = watch::channel(true);
         Ok(Self {
             shared_dir,
             max_upload_bytes,
             session_idle_timeout,
             lockout_duration,
             pepper,
+            lan_ip_provider,
             inner: Arc::new(Mutex::new(InnerState {
                 running: false,
                 pin: String::new(),
@@ -155,12 +185,29 @@ impl AppState {
                 sessions: HashMap::new(),
                 login_attempts: HashMap::new(),
                 shared_files: BTreeMap::new(),
+                cancel_tx,
             })),
         })
     }
 
     pub fn shared_dir(&self) -> &FsPath {
         &self.shared_dir
+    }
+
+    pub fn resolved_lan_url(&self) -> Option<String> {
+        (self.lan_ip_provider)()
+            .filter(|ip| ip.is_private() && !ip.is_loopback() && !ip.is_link_local())
+            .map(|ip| format!("http://{}:{}", ip, SERVER_PORT))
+    }
+
+    fn touch_session(&self, session_key: &[u8; 32]) {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.running {
+            return;
+        }
+        if let Some(info) = inner.sessions.get_mut(session_key) {
+            info.last_seen = Instant::now();
+        }
     }
 
     fn set_new_pin(&self, inner: &mut InnerState) {
@@ -185,9 +232,20 @@ impl AppState {
         let now = Instant::now();
         self.purge_expired_sessions(inner, now);
         let received = list_tracked_files_sync(&self.shared_dir, &inner.shared_files, &FileOwner::Laptop);
+        let (url, url_error) = match self.resolved_lan_url() {
+            Some(u) => (u, None),
+            None => (
+                String::new(),
+                Some(
+                    "No local Wi-Fi or Ethernet network detected. Connect to Wi-Fi or a hotspot."
+                        .to_string(),
+                ),
+            ),
+        };
         AdminStatus {
             running: inner.running,
-            url: lan_url(),
+            url,
+            url_error,
             pin: if inner.running {
                 inner.pin.clone()
             } else {
@@ -211,20 +269,100 @@ pub fn default_shared_dir() -> PathBuf {
     PathBuf::from("Downloads").join("Received")
 }
 
-pub fn lan_url() -> String {
-    let ip = detect_lan_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    format!("http://{}:{}", ip, SERVER_PORT)
+pub fn lan_url() -> Option<String> {
+    detect_lan_ip().map(|ip| format!("http://{}:{}", ip, SERVER_PORT))
 }
 
-fn detect_lan_ip() -> Option<IpAddr> {
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    let addr = socket.local_addr().ok()?.ip();
-    if addr.is_unspecified() {
-        None
-    } else {
-        Some(addr)
+pub fn detect_lan_ip() -> Option<Ipv4Addr> {
+    let ifaces = local_ip_address::list_afinet_netifas().ok()?;
+    select_best_lan_ip(&ifaces)
+}
+
+pub fn select_best_lan_ip(interfaces: &[(String, IpAddr)]) -> Option<Ipv4Addr> {
+    let mut candidates: Vec<(i32, &str, Ipv4Addr)> = interfaces
+        .iter()
+        .filter_map(|(name, ip)| {
+            let IpAddr::V4(v4) = *ip else {
+                return None;
+            };
+            if !v4.is_private() || v4.is_loopback() || v4.is_link_local() {
+                return None;
+            }
+            Some((score_interface(name, v4), name.as_str(), v4))
+        })
+        .collect();
+
+    // Highest score first; deterministic tie-breaker by name then IP.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)).then_with(|| a.2.cmp(&b.2)));
+    candidates.first().map(|(_, _, ip)| *ip)
+}
+
+fn score_interface(name: &str, ip: Ipv4Addr) -> i32 {
+    let lower = name.to_ascii_lowercase();
+
+    let vm_or_virtual = [
+        "vethernet",
+        "virtual",
+        "vbox",
+        "virtualbox",
+        "vmware",
+        "vmnet",
+        "hyper-v",
+        "wsl",
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "tailscale",
+        "wireguard",
+        "wg",
+        "tun",
+        "tap",
+        "zerotier",
+        "nordlynx",
+        "hamachi",
+        "bluetooth",
+        "npcap",
+        "loopback",
+        "pseudo",
+        "utun",
+        "awdl",
+    ];
+    if vm_or_virtual.iter().any(|kw| lower.contains(kw)) {
+        return -100;
     }
+
+    // Common VirtualBox host-only subnet if adapter name was customized.
+    let octets = ip.octets();
+    if octets[0] == 192 && octets[1] == 168 && octets[2] == 56 {
+        return -50;
+    }
+
+    if lower.contains("wi-fi")
+        || lower.contains("wifi")
+        || lower.contains("wlan")
+        || lower.contains("wireless")
+        || lower == "en0"
+    {
+        return 100;
+    }
+
+    if lower.contains("local area connection*") {
+        // Windows Mobile Hotspot virtual adapter (e.g. 192.168.137.1)
+        return 90;
+    }
+
+    if lower.contains("ethernet")
+        || lower.starts_with("eth")
+        || lower.starts_with("enp")
+        || lower.starts_with("eno")
+        || lower.starts_with("ens")
+        || lower.contains("local area connection")
+    {
+        return 80;
+    }
+
+    0
 }
 
 fn generate_pin() -> String {
@@ -358,11 +496,14 @@ async fn admin_toggle(
     if payload.running {
         if !inner.running {
             inner.running = true;
+            let (cancel_tx, _) = watch::channel(false);
+            inner.cancel_tx = cancel_tx;
             state.set_new_pin(&mut inner);
             inner.login_attempts.clear();
         }
     } else {
         inner.running = false;
+        let _ = inner.cancel_tx.send(true);
         inner.pin.clear();
         inner.pin_mac = [0u8; 32];
         inner.global_pin_failures = 0;
@@ -384,8 +525,10 @@ async fn admin_limit(
     Ok(Json(state.build_status(&mut inner)))
 }
 
-async fn admin_qr() -> Result<Response, StatusCode> {
-    let url = lan_url();
+async fn admin_qr(State(state): State<AppState>) -> Result<Response, StatusCode> {
+    let Some(url) = state.resolved_lan_url() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
     let code = QrCode::new(url.as_bytes()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let svg_xml = code
         .render::<svg::Color>()
@@ -406,7 +549,7 @@ async fn admin_upload(
     State(state): State<AppState>,
     multipart: Multipart,
 ) -> Result<Json<AdminStatus>, StatusCode> {
-    let uploaded = handle_multipart_upload(&state, multipart).await?;
+    let uploaded = handle_multipart_upload(&state, multipart, None, None).await?;
     let mut inner = state.inner.lock().unwrap();
     for name in uploaded {
         inner.shared_files.insert(name, FileOwner::Laptop);
@@ -671,8 +814,108 @@ async fn phone_download(
     let client_ip = connect_info
         .map(|Extension(ci)| ci.0.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    let _ = validate_phone_session(&state, &headers, client_ip)?;
-    serve_tracked_download(&state, &name).await
+    let session_key = validate_phone_session(&state, &headers, client_ip)?;
+    let cancel_rx = {
+        let inner = state.inner.lock().unwrap();
+        if !inner.running {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        inner.cancel_tx.subscribe()
+    };
+    serve_phone_download(&state, &name, session_key, cancel_rx).await
+}
+
+async fn serve_phone_download(
+    state: &AppState,
+    name: &str,
+    session_key: [u8; 32],
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Response, StatusCode> {
+    validate_download_name(name)?;
+    {
+        let inner = state.inner.lock().unwrap();
+        if !inner.shared_files.contains_key(name) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    }
+
+    let (file_path, file_size) = resolve_safe_existing_file(&state.shared_dir, name).await?;
+    let mut file = tokio::fs::File::open(&file_path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let state_clone = state.clone();
+
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            if *cancel_rx.borrow() {
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "sharing stopped",
+                    )))
+                    .await;
+                break;
+            }
+            let read_res = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    let _ = tx
+                        .send(Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "sharing stopped",
+                        )))
+                        .await;
+                    break;
+                }
+                res = file.read(&mut buf) => res,
+            };
+
+            match read_res {
+                Ok(0) => break,
+                Ok(n) => {
+                    state_clone.touch_session(&session_key);
+                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                    let send_ok = tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => {
+                            let _ = tx
+                                .try_send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "sharing stopped",
+                                )));
+                            false
+                        }
+                        res = tx.send(Ok(chunk)) => res.is_ok(),
+                    };
+                    if !send_ok {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let body_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let body = Body::from_stream(body_stream);
+
+    let disposition = content_disposition_attachment(name);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, file_size.to_string())
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(body)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn serve_tracked_download(state: &AppState, name: &str) -> Result<Response, StatusCode> {
@@ -744,8 +987,23 @@ async fn phone_upload(
         .map(|Extension(ci)| ci.0.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let session_key = validate_phone_session(&state, &headers, client_ip)?;
-    let uploaded = handle_multipart_upload(&state, multipart).await?;
+    let cancel_rx = {
+        let inner = state.inner.lock().unwrap();
+        if !inner.running {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        inner.cancel_tx.subscribe()
+    };
+    let uploaded =
+        handle_multipart_upload(&state, multipart, Some(cancel_rx), Some(session_key)).await?;
     let mut inner = state.inner.lock().unwrap();
+    if !inner.running {
+        // Sharing was stopped right as upload finished: remove uploaded files.
+        for name in &uploaded {
+            let _ = std::fs::remove_file(state.shared_dir.join(name));
+        }
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     for name in uploaded {
         inner
             .shared_files
@@ -757,13 +1015,26 @@ async fn phone_upload(
 async fn handle_multipart_upload(
     state: &AppState,
     mut multipart: Multipart,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+    session_key: Option<[u8; 32]>,
 ) -> Result<Vec<String>, StatusCode> {
     let mut cleanup = PartialFileCleanup::new();
     let mut total_bytes: u64 = 0;
     let mut uploaded_names: Vec<String> = Vec::new();
 
     loop {
-        let next = multipart.next_field().await;
+        if cancel_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        let next = match cancel_rx.as_mut() {
+            Some(rx) => tokio::select! {
+                biased;
+                _ = rx.changed() => return Err(StatusCode::SERVICE_UNAVAILABLE),
+                res = multipart.next_field() => res,
+            },
+            None => multipart.next_field().await,
+        };
         let field = match next {
             Ok(Some(f)) => f,
             Ok(None) => break,
@@ -787,14 +1058,36 @@ async fn handle_multipart_upload(
         cleanup.track(dest_path);
 
         let mut field = field;
-        while let Some(chunk_res) = field.chunk().await.transpose() {
-            let chunk = match chunk_res {
-                Ok(c) => c,
+        loop {
+            if cancel_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false) {
+                drop(file);
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+
+            let chunk_opt = match cancel_rx.as_mut() {
+                Some(rx) => tokio::select! {
+                    biased;
+                    _ = rx.changed() => {
+                        drop(file);
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    res = field.chunk() => res,
+                },
+                None => field.chunk().await,
+            };
+
+            let chunk = match chunk_opt {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
                 Err(_) => {
                     drop(file);
                     return Err(StatusCode::BAD_REQUEST);
                 }
             };
+
+            if let Some(ref sk) = session_key {
+                state.touch_session(sk);
+            }
 
             total_bytes = total_bytes.saturating_add(chunk.len() as u64);
             if total_bytes > state.max_upload_bytes {
@@ -818,6 +1111,10 @@ async fn handle_multipart_upload(
 
     if uploaded_names.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
+    }
+
+    if cancel_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
     cleanup.commit();
