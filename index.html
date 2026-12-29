@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LAN share</title>
+<style>
+:root{--bg:#eef2f6;--card:#fff;--ink:#142233;--dim:#566579;--line:#cfd8e3;--go:#1f4fd8;--on:#fff;--bad:#b3261e}
+@media (prefers-color-scheme:dark){:root{--bg:#101a27;--card:#182536;--ink:#e8eef6;--dim:#9dadc2;--line:#2d3f57;--go:#8fb0ff;--on:#0c1830;--bad:#ff9d94}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:24px 16px}
+h1{font-size:1.6rem;margin:0 0 16px}
+h2{font-size:1.1rem;margin:28px 0 8px}
+input,button,.btn{font:inherit;border-radius:10px;padding:12px 16px;border:1px solid var(--line)}
+input{width:100%;background:var(--card);color:var(--ink);font-size:1.4rem;text-align:center;margin-bottom:12px}
+button,.btn{display:block;width:100%;background:var(--go);color:var(--on);border:0;font-weight:600;text-align:center;cursor:pointer}
+.drop{display:block;border:2px dashed var(--go);border-radius:14px;padding:32px 16px;text-align:center;background:var(--card);cursor:pointer}
+.drop input{position:absolute;opacity:0;width:1px;height:1px}
+.drop:focus-within,button:focus-visible,a:focus-visible{outline:3px solid var(--go);outline-offset:3px}
+progress{width:100%;margin-top:12px;accent-color:var(--go)}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
+li div{flex:1;min-width:0;overflow-wrap:anywhere}
+small,.dim{color:var(--dim);display:block}
+a{color:var(--go);font-weight:600;padding:8px}
+.actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.remove{display:inline-block;width:auto;background:transparent;color:var(--bad);border:1px solid var(--line);padding:6px 10px;border-radius:8px;font-size:.875rem;font-weight:600}
+#msg{min-height:1.5em;margin-top:12px}
+.bad{color:var(--bad)}
+</style>
+</head>
+<body>
+<main>
+  <h1>LAN share</h1>
+
+  <form id="login">
+    <label for="pin">Enter the PIN shown on your laptop</label>
+    <input id="pin" type="password" inputmode="numeric" autocomplete="off" required>
+    <button>Connect</button>
+  </form>
+
+  <section id="app" hidden>
+    <label class="drop">
+      <input id="picker" type="file" multiple>
+      <strong>Send files to laptop</strong>
+      <span class="dim">Tap to choose</span>
+    </label>
+    <progress id="bar" max="100" value="0" hidden></progress>
+
+    <h2>Files on laptop</h2>
+    <ul id="list"></ul>
+    <button id="refresh" type="button">Refresh list</button>
+  </section>
+
+  <p id="msg" role="status"></p>
+</main>
+
+<script>
+// Backend contract:
+// POST /api/login          JSON {pin}  -> 200 + HttpOnly session cookie, 401 wrong PIN, 429 too many tries
+// GET  /api/files                      -> 200 [{"name":"a.pdf","size":1234}], 401 if no session
+// GET  /api/download/{name}            -> file with Content-Disposition: attachment
+// POST /api/upload         multipart, field "file" (repeated) -> 200
+const DEMO = location.protocol === 'file:'; // preview without a backend
+const $ = id => document.getElementById(id);
+
+function say(text, bad) {
+  $('msg').textContent = text;
+  $('msg').className = bad ? 'bad' : '';
+}
+function showApp(on) {
+  $('app').hidden = !on;
+  $('login').hidden = on;
+}
+function size(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  while (bytes >= 1024 && i < 3) { bytes /= 1024; i++; }
+  return bytes.toFixed(i ? 1 : 0) + ' ' + units[i];
+}
+
+async function loadFiles() {
+  let files = [{ name: 'notes.pdf', size: 482000 }, { name: 'photo.jpg', size: 3100000 }];
+  if (!DEMO) {
+    try {
+      const res = await fetch('/api/files');
+      if (res.status === 503) { showApp(false); return say('Sharing is off', true); }
+      if (res.status === 401) return showApp(false);
+      if (!res.ok) throw new Error();
+      files = await res.json();
+    } catch {
+      return say('Can’t reach the laptop. Check the app is running and refresh.', true);
+    }
+  }
+  showApp(true);
+  $('list').replaceChildren(...files.map(f => {
+    const li = document.createElement('li');
+    const info = document.createElement('div');
+    const meta = document.createElement('small');
+    const actions = document.createElement('span');
+    const link = document.createElement('a');
+    meta.textContent = size(f.size);
+    info.append(f.name, meta);
+    actions.className = 'actions';
+    link.textContent = 'Download';
+    link.href = '/api/download/' + encodeURIComponent(f.name);
+    actions.append(link);
+    if (f.can_remove) {
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'remove';
+      del.textContent = 'Remove';
+      del.onclick = async () => {
+        if (DEMO) return say('Preview only: nothing was removed.');
+        try {
+          const res = await fetch('/api/files/' + encodeURIComponent(f.name), { method: 'DELETE' });
+          if (res.status === 503) { showApp(false); return say('Sharing is off', true); }
+          if (res.status === 401) { showApp(false); return say('Enter the PIN again.', true); }
+          if (!res.ok) return say('Could not remove file.', true);
+          say('Removed.');
+          loadFiles();
+        } catch {
+          say('Can’t reach the laptop. Check the app is running and refresh.', true);
+        }
+      };
+      actions.append(del);
+    }
+    li.append(info, actions);
+    return li;
+  }));
+  if (!files.length) $('list').textContent = 'No files yet. Add some to the shared folder.';
+}
+
+$('login').onsubmit = async e => {
+  e.preventDefault();
+  say('');
+  if (DEMO) return loadFiles();
+  try {
+    const res = await fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: $('pin').value })
+    });
+    if (res.status === 503) return say('Sharing is off', true);
+    if (res.status === 403) {
+      const reason = await res.text();
+      return say(reason || 'Phone limit reached. Ask the laptop owner.', true);
+    }
+    if (res.status === 429) return say('Too many tries. Wait a minute.', true);
+    if (!res.ok) return say('Wrong PIN. Try again.', true);
+    $('pin').value = '';
+    loadFiles();
+  } catch {
+    say('Can’t reach the laptop. Check both are on the same Wi-Fi.', true);
+  }
+};
+
+$('picker').onchange = () => {
+  const picker = $('picker');
+  if (!picker.files.length) return;
+  if (DEMO) return say('Preview only: nothing was sent.');
+  const data = new FormData();
+  for (const file of picker.files) data.append('file', file);
+
+  const xhr = new XMLHttpRequest(); // fetch has no upload progress
+  const done = (text, bad) => {
+    $('bar').hidden = true;
+    picker.disabled = false;
+    picker.value = '';
+    say(text, bad);
+  };
+  xhr.upload.onprogress = e => { if (e.lengthComputable) $('bar').value = e.loaded / e.total * 100; };
+  xhr.onload = () => {
+    if (xhr.status === 503) { done('Sharing is off', true); return showApp(false); }
+    if (xhr.status === 401) { done('Enter the PIN again.', true); return showApp(false); }
+    if (xhr.status !== 200) return done('Upload failed. Try again.', true);
+    done('Sent to laptop.');
+    loadFiles();
+  };
+  xhr.onerror = () => done('Connection lost. Try again.', true);
+  $('bar').value = 0;
+  $('bar').hidden = false;
+  picker.disabled = true;
+  say('Sending…');
+  xhr.open('POST', '/api/upload');
+  xhr.send(data);
+};
+
+$('refresh').onclick = () => { say(''); loadFiles(); };
+if (!DEMO) loadFiles();
+</script>
+</body>
+</html>
