@@ -148,14 +148,16 @@ function show(s) {
   $('state').textContent = running ? 'Sharing is on' : 'Sharing is off';
   $('toggle').textContent = running ? 'Stop sharing' : 'Start sharing';
   $('connect').hidden = !running;
-  $('url').textContent = s.url;
+  const hasUrl = Boolean(s.url);
+  $('url').textContent = hasUrl ? s.url : (s.url_error || 'No local network detected. Connect to Wi-Fi or a hotspot.');
+  $('url').className = hasUrl ? 'big' : 'bad';
   renderPin();
   $('folder').textContent = s.folder;
   if (document.activeElement !== $('max')) $('max').value = s.max_phones;
   $('count').textContent = s.connected + ' connected';
-  $('qr').hidden = DEMO;
-  if (running && !DEMO && !$('qr').getAttribute('src')) $('qr').src = '/api/admin/qr';
-  if (!running) $('qr').removeAttribute('src');
+  $('qr').hidden = DEMO || !hasUrl;
+  if (running && !DEMO && hasUrl && !$('qr').getAttribute('src')) $('qr').src = '/api/admin/qr';
+  if (!running || !hasUrl) $('qr').removeAttribute('src');
   $('list').replaceChildren(...s.received.map(f => {
     const li = document.createElement('li');
     const name = document.createElement('span');
